@@ -1,0 +1,16 @@
+{
+  "name": "Shree Krishna Enterprise",
+  "short_name": "Shree Krishna",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f7fb",
+  "theme_color": "#18233a",
+  "icons": [
+    {
+      "src": "/app-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
