@@ -337,6 +337,29 @@ const initialCustomers = [
   { id: 'customer-3', name: 'Royal Constructions', phone: '9000012345', email: 'accounts@royalbuild.com', gst: '33AABCR9012C1Z8', address: 'T Nagar, Chennai', state: 'Tamil Nadu' },
 ]
 
+const stateByCode = {
+  '01': 'Jammu and Kashmir', '02': 'Himachal Pradesh', '03': 'Punjab', '04': 'Chandigarh', '05': 'Uttarakhand',
+  '06': 'Haryana', '07': 'Delhi', '08': 'Rajasthan', '09': 'Uttar Pradesh', '10': 'Bihar', '11': 'Sikkim',
+  '12': 'Arunachal Pradesh', '13': 'Nagaland', '14': 'Manipur', '15': 'Mizoram', '16': 'Tripura', '17': 'Meghalaya',
+  '18': 'Assam', '19': 'West Bengal', '20': 'Jharkhand', '21': 'Odisha', '22': 'Chhattisgarh', '23': 'Madhya Pradesh',
+  '24': 'Gujarat', '26': 'Dadra and Nagar Haveli and Daman and Diu', '27': 'Maharashtra', '29': 'Karnataka',
+  '30': 'Goa', '31': 'Lakshadweep', '32': 'Kerala', '33': 'Tamil Nadu', '34': 'Puducherry',
+  '35': 'Andaman and Nicobar Islands', '36': 'Telangana', '37': 'Andhra Pradesh', '38': 'Ladakh', '97': 'Other Territory',
+}
+const stateOptions = Object.entries(stateByCode).sort(([first], [second]) => first.localeCompare(second))
+const sellerStateCode = '33'
+
+function findStateCode(stateName) {
+  const normalize = (value) => String(value || '').toLowerCase().replace(/[^a-z]/g, '')
+  return stateOptions.find(([, name]) => normalize(name) === normalize(stateName))?.[0] || ''
+}
+
+// Empty when the state is not known, so the bill asks for it instead of guessing.
+function getCustomerStateCode(customer) {
+  const gstinCode = String(customer.gst || customer.gstin || '').trim().slice(0, 2)
+  return findStateCode(customer.state) || (stateByCode[gstinCode] ? gstinCode : '')
+}
+
 function createNextCustomerCode(customers) {
   const highestId = customers.reduce((highest, customer) => {
     const match = String(customer.customerCode || '').match(/^CUS-(\d+)$/i)
@@ -624,7 +647,7 @@ function CustomerManagement({ isAdmin }) {
                 <label>Phone Number<input name="phone" defaultValue={editing?.phone || ''} required /></label>
                 <label>Email<input name="email" type="email" defaultValue={editing?.email || ''} /></label>
                 <label>GST Number<input name="gst" defaultValue={editing?.gst || ''} placeholder="33AAAAA0000A1Z5" /></label>
-                <label>State<input name="state" defaultValue={editing?.state || 'Tamil Nadu'} /></label>
+                <label>State<select name="state" defaultValue={editing ? stateByCode[getCustomerStateCode(editing)] || '' : stateByCode[sellerStateCode]}><option value="">Select state</option>{stateOptions.map(([code, name]) => <option key={code} value={name}>{name}</option>)}</select></label>
                 <label>Address<input name="address" defaultValue={editing?.address || ''} /></label>
               </div>
               {error && <p className="form-error">{error}</p>}
@@ -644,8 +667,9 @@ const formatCurrency = (value) => `₹${Number(value || 0).toLocaleString('en-IN
 const formatBillCurrency = (value) => `₹${Number(value || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 function amountInWords(value) {
-  const number = Math.round(Number(value || 0))
-  if (number === 0) return 'Rupees Zero only.'
+  const totalPaise = Math.round(roundMoney(value) * 100)
+  const number = Math.floor(totalPaise / 100)
+  const paise = totalPaise % 100
 
   const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
   const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
@@ -660,16 +684,13 @@ function amountInWords(value) {
     return `${ones[Math.floor(amount / 100)]} Hundred${amount % 100 ? ` ${belowHundred(amount % 100)}` : ''}`
   }
 
-  let words = ''
-  const crores = Math.floor(number / 10000000)
-  const lakhs = Math.floor((number % 10000000) / 100000)
-  const thousands = Math.floor((number % 100000) / 1000)
-  const remainder = number % 1000
-  if (crores) words += `${belowHundred(crores)} Crore `
-  if (lakhs) words += `${belowHundred(lakhs)} Lakh `
-  if (thousands) words += `${belowHundred(thousands)} Thousand `
-  if (remainder) words += belowThousand(remainder)
-  return `Rupees ${words.trim()} only.`
+  function wholeNumber(amount) {
+    if (amount < 1000) return belowThousand(amount)
+    const [size, name] = amount >= 10000000 ? [10000000, 'Crore'] : amount >= 100000 ? [100000, 'Lakh'] : [1000, 'Thousand']
+    return `${wholeNumber(Math.floor(amount / size))} ${name} ${wholeNumber(amount % size)}`.trim()
+  }
+
+  return `Rupees ${wholeNumber(number) || 'Zero'}${paise ? ` and ${belowHundred(paise)} Paise` : ''} only.`
 }
 
 function BillingSystem() {
@@ -1115,6 +1136,34 @@ function loadCompanyDetails() {
   }
 }
 
+const invoiceCountersKey = 'ske-invoice-counters'
+
+// April to March, for example '26-27'.
+function getFinancialYear(date) {
+  const startYear = date.getMonth() >= 3 ? date.getFullYear() : date.getFullYear() - 1
+  return `${String(startYear).slice(-2)}-${String(startYear + 1).slice(-2)}`
+}
+
+function loadInvoiceCounters() {
+  const counters = JSON.parse(localStorage.getItem(invoiceCountersKey) || '{}')
+  return counters && typeof counters === 'object' && !Array.isArray(counters) ? counters : {}
+}
+
+// Consecutive numbers per financial year, such as SKE-26-27-0001 (GST allows at
+// most 16 characters). The last number is stored, so a removed bill's number is never reused.
+function issueInvoiceNumber(isGstBill, date, invoices) {
+  const series = `${isGstBill ? 'SKE' : 'BOS'}-${getFinancialYear(date)}`
+  const counters = loadInvoiceCounters()
+  const highestSaved = invoices.reduce((highest, invoice) => {
+    const number = String(invoice.number || '')
+    const sequence = number.startsWith(`${series}-`) ? Number(number.slice(series.length + 1)) : 0
+    return Number.isInteger(sequence) ? Math.max(highest, sequence) : highest
+  }, 0)
+  const next = Math.max(Number(counters[series]) || 0, highestSaved) + 1
+  localStorage.setItem(invoiceCountersKey, JSON.stringify({ ...counters, [series]: next }))
+  return `${series}-${String(next).padStart(4, '0')}`
+}
+
 function roundMoney(value) {
   return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100
 }
@@ -1137,6 +1186,8 @@ function withInvoicePayments(invoice, payments) {
 }
 
 function BillDocument({ invoice, companyDetails, qrDataUrl }) {
+  const isGstBill = invoice.taxType === 'GST'
+  const placeCode = findStateCode(invoice.placeOfSupply)
   return (
     <div className="simple-bill-preview">
       <div className="simple-bill-topline">
@@ -1149,7 +1200,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         <p>{companyDetails.address}</p>
         <p>Phone / WhatsApp: {companyDetails.phone} | Email: {companyDetails.email}</p>
         <p><strong>Seller GSTIN: {companyDetails.gstin}</strong></p>
-        <h3>TAX INVOICE</h3>
+        <h3>{isGstBill ? 'TAX INVOICE' : 'BILL OF SUPPLY'}</h3>
       </header>
       <section className="simple-bill-meta">
         <div>
@@ -1159,7 +1210,8 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           <p>Mobile: {invoice.customer?.mobile || invoice.customer?.phone || '-'}</p>
           <p>Email: {invoice.customer?.email || '-'}</p>
           <p>Buyer GSTIN: {invoice.customer?.gst || invoice.customer?.gstin || '-'}</p>
-          <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? 'Inter State - IGST' : 'Within State - CGST + SGST'}</p>
+          {placeCode && <p>Place of Supply: {stateByCode[placeCode]} ({placeCode})</p>}
+          {isGstBill && <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? 'Inter State - IGST' : 'Within State - CGST + SGST'}</p>}
         </div>
         <div className="simple-bill-reference">
           <p><strong>Invoice No:</strong> {invoice.number}</p>
@@ -1168,14 +1220,14 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         </div>
       </section>
       <table className="simple-bill-items">
-        <thead><tr><th>Item No</th><th>Item description</th><th>HSN Code</th><th>Qty</th><th>Rate</th><th>Discount</th><th>GST Rate</th><th>Amount</th></tr></thead>
+        <thead><tr><th>Item No</th><th>Item description</th><th>HSN Code</th><th>Qty</th><th>Rate</th><th>Discount</th>{isGstBill && <th>GST Rate</th>}<th>Amount</th></tr></thead>
         <tbody>{invoice.items?.map((item, index) => {
           const taxable = Math.max(0, item.quantity * item.rate - Number(item.discount || 0))
           const tax = invoice.taxType === 'GST' ? taxable * Number(item.gst || 0) / 100 : 0
           return (
             <tr key={`${item.productId}-${index}`}>
               <td>{index + 1}</td><td>{item.name}</td><td>{item.hsn || '-'}</td><td>{item.quantity}</td>
-              <td>{formatBillCurrency(item.rate)}</td><td>{formatBillCurrency(item.discount || 0)}</td><td>{item.gst || 0}%</td>
+              <td>{formatBillCurrency(item.rate)}</td><td>{formatBillCurrency(item.discount || 0)}</td>{isGstBill && <td>{item.gst || 0}%</td>}
               <td>{formatBillCurrency(taxable + tax)}</td>
             </tr>
           )
@@ -1197,6 +1249,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         <div className="simple-bill-totals">
           <div><span>Subtotal:</span><strong>{formatBillCurrency(invoice.grossSubtotal ?? invoice.subtotal)}</strong></div>
           <div><span>Discount:</span><strong>{formatBillCurrency(invoice.discount || 0)}</strong></div>
+          {isGstBill && <div><span>Taxable Value:</span><strong>{formatBillCurrency(invoice.subtotal)}</strong></div>}
           {invoice.taxType === 'GST' && invoice.supplyType === 'inter'
             ? <div><span>IGST:</span><strong>{formatBillCurrency(invoice.igst)}</strong></div>
             : invoice.taxType === 'GST'
@@ -1206,6 +1259,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         </div>
       </section>
       {qrDataUrl && getInvoiceBalance(invoice) > 0 && <div className="simple-bill-qr"><img src={qrDataUrl} alt="Payment QR" /><span>Scan to pay</span></div>}
+      <div className="simple-bill-signature"><span>For {companyDetails.name}</span><strong>Authorised Signatory</strong></div>
       <footer className="simple-bill-footer">{companyDetails.invoiceFooter}</footer>
     </div>
   )
@@ -1285,7 +1339,14 @@ function CompanySettings() {
     if (!window.confirm('Restore this backup? Matching application data will be replaced.')) return
 
     try {
+      // Never move invoice numbers backwards when an older backup is restored.
+      const currentCounters = loadInvoiceCounters()
       entries.forEach(([key, value]) => localStorage.setItem(key, value))
+      const restoredCounters = loadInvoiceCounters()
+      Object.entries(currentCounters).forEach(([series, number]) => {
+        restoredCounters[series] = Math.max(Number(restoredCounters[series]) || 0, Number(number) || 0)
+      })
+      localStorage.setItem(invoiceCountersKey, JSON.stringify(restoredCounters))
       setMessage('Backup restored. Reloading application data...')
       window.setTimeout(() => window.location.reload(), 700)
     } catch {
@@ -1717,18 +1778,6 @@ function PurchaseManagement() {
   )
 }
 
-const stateByCode = {
-  '33': 'Tamil Nadu',
-  '29': 'Karnataka',
-  '32': 'Kerala',
-  '27': 'Maharashtra',
-  '07': 'Delhi',
-  '24': 'Gujarat',
-  '09': 'Uttar Pradesh',
-  '36': 'Telangana',
-  '37': 'Andhra Pradesh',
-}
-
 const initialSuppliers = [
   { id: 'supplier-1', name: 'Sephagin Camphors', contact: '', mobile: '', whatsapp: '', email: '', gstin: '', stateCode: '33', state: 'Tamil Nadu', pin: '', openingBalance: 0, terms: 'e.g. 30 days', address: '' },
 ]
@@ -1840,7 +1889,7 @@ function SupplierManagement() {
             <label>GSTIN (15 characters)<input value={form.gstin} maxLength="15" onChange={(event) => updateField('gstin', event.target.value)} placeholder="33ABCDE1234F1Z5" /></label>
             <label>State
               <select value={form.stateCode} onChange={(event) => updateField('stateCode', event.target.value)}>
-                {Object.entries(stateByCode).map(([code, state]) => <option key={code} value={code}>{code} - {state}</option>)}
+                {stateOptions.map(([code, state]) => <option key={code} value={code}>{code} - {state}</option>)}
               </select>
             </label>
             <label>PIN code<input value={form.pin} onChange={(event) => updateField('pin', event.target.value)} /></label>
@@ -2586,7 +2635,8 @@ function BillPreparation() {
   const [selectedCustomerId, setSelectedCustomerId] = useState('new')
   const [buyer, setBuyer] = useState({ name: '', mobile: '', email: '', gstin: '', address: '' })
   const [gstEnabled, setGstEnabled] = useState(true)
-  const [supplyType, setSupplyType] = useState('intra')
+  const [placeOfSupply, setPlaceOfSupply] = useState(sellerStateCode)
+  const supplyType = placeOfSupply && placeOfSupply !== sellerStateCode ? 'inter' : 'intra'
   const [lines, setLines] = useState([])
   const [draftLine, setDraftLine] = useState({ productId: '', quantity: 1, discount: 0 })
   const [qrDataUrl, setQrDataUrl] = useState('')
@@ -2648,7 +2698,7 @@ function BillPreparation() {
     setSelectedCustomerId(id)
     if (id === 'new') {
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
-      setSupplyType('intra')
+      setPlaceOfSupply(sellerStateCode)
       return
     }
 
@@ -2661,7 +2711,13 @@ function BillPreparation() {
       gstin: customer.gst || customer.gstin || '',
       address: customer.address || '',
     })
-    setSupplyType(customer.state && customer.state.toLowerCase() !== 'tamil nadu' ? 'inter' : 'intra')
+    setPlaceOfSupply(getCustomerStateCode(customer))
+  }
+
+  function updateBuyerGstin(value) {
+    setBuyer((current) => ({ ...current, gstin: value }))
+    const code = value.trim().slice(0, 2)
+    if (stateByCode[code]) setPlaceOfSupply(code)
   }
 
   function startNewBill() {
@@ -2673,7 +2729,7 @@ function BillPreparation() {
     setLines([])
     setDraftLine({ productId: '', quantity: 1, discount: 0 })
     setGstEnabled(true)
-    setSupplyType('intra')
+    setPlaceOfSupply(sellerStateCode)
     setGeneratedBill(null)
     setPreview(null)
     setError('')
@@ -2725,7 +2781,8 @@ function BillPreparation() {
     }
     return result
   }, { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 })
-  totals.total = totals.taxable + totals.cgst + totals.sgst + totals.igst
+  Object.keys(totals).forEach((key) => { totals[key] = roundMoney(totals[key]) })
+  totals.total = roundMoney(totals.taxable + totals.cgst + totals.sgst + totals.igst)
 
   useEffect(() => {
     const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
@@ -2744,6 +2801,14 @@ function BillPreparation() {
     }
     if (lines.length === 0) {
       setError('Add at least one product.')
+      return
+    }
+    if (!placeOfSupply) {
+      setError('Select the Place of Supply for this customer.')
+      return
+    }
+    if (gstEnabled && (!companyDetails.gstin.trim() || !companyDetails.address.trim())) {
+      setError('A GST bill needs your Seller GSTIN and address. An administrator must fill them in Settings first.')
       return
     }
 
@@ -2773,7 +2838,7 @@ function BillPreparation() {
       const date = new Date(now)
       const invoice = {
         id: `invoice-${now}`,
-        number: `SKE-${date.getFullYear()}-${String(now).slice(-8)}`,
+        number: issueInvoiceNumber(gstEnabled, date, invoices),
         date: date.toLocaleDateString('en-IN'),
         time: date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
         customer: {
@@ -2782,7 +2847,7 @@ function BillPreparation() {
           mobile: buyer.mobile.trim(),
           gst: buyer.gstin.trim().toUpperCase(),
         },
-        placeOfSupply: supplyType === 'inter' ? 'Other State' : 'Tamil Nadu',
+        placeOfSupply: stateByCode[placeOfSupply],
         taxType: gstEnabled ? 'GST' : 'Non-GST',
         supplyType,
         gstOn: gstEnabled,
@@ -2794,7 +2859,7 @@ function BillPreparation() {
         cgst: totals.cgst,
         sgst: totals.sgst,
         igst: totals.igst,
-        totalTax: totals.cgst + totals.sgst + totals.igst,
+        totalTax: roundMoney(totals.cgst + totals.sgst + totals.igst),
         grandTotal: totals.total,
         status: 'Pending',
         paymentMethod: 'UPI',
@@ -2820,7 +2885,7 @@ function BillPreparation() {
         email: buyer.email.trim(),
         gst: buyer.gstin.trim().toUpperCase(),
         address: buyer.address.trim(),
-        state: supplyType === 'inter' ? 'Other State' : 'Tamil Nadu',
+        state: stateByCode[getCustomerStateCode(existingCustomer || {})] || stateByCode[placeOfSupply],
       }
       const savedCustomer = existingCustomer
         ? { ...existingCustomer, ...customerData }
@@ -2862,6 +2927,7 @@ function BillPreparation() {
       setLines([])
       setDraftLine({ productId: '', quantity: 1, discount: 0 })
       setSelectedCustomerId('new')
+      setPlaceOfSupply(sellerStateCode)
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
     } catch (billError) {
       setError(billError.message)
@@ -2949,7 +3015,7 @@ function BillPreparation() {
             {selectedCustomerId === 'new' && <label>Customer name *<input value={buyer.name} onChange={(event) => setBuyer((current) => ({ ...current, name: event.target.value }))} /></label>}
             <label>Mobile / WhatsApp number (with country code)<input value={buyer.mobile} onChange={(event) => setBuyer((current) => ({ ...current, mobile: event.target.value }))} placeholder="91XXXXXXXXXX" readOnly={selectedCustomerId !== 'new'} /></label>
             <label>Email<input type="email" value={buyer.email} onChange={(event) => setBuyer((current) => ({ ...current, email: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
-            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => setBuyer((current) => ({ ...current, gstin: event.target.value }))} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
+            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => updateBuyerGstin(event.target.value)} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
             <label className="bill-address">Address<textarea value={buyer.address} onChange={(event) => setBuyer((current) => ({ ...current, address: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
           </>}
         </div>
@@ -2958,7 +3024,7 @@ function BillPreparation() {
       <article className="panel bill-items-panel">
         <div className="bill-items-options">
           <label className="bill-gst-check"><input type="checkbox" checked={gstEnabled} onChange={(event) => setGstEnabled(event.target.checked)} /> Apply GST for this invoice (uncheck for non-GST bill)</label>
-          <label>Supply Type / விற்பனை முறை<select value={supplyType} onChange={(event) => setSupplyType(event.target.value)}><option value="intra">Within State - Tamil Nadu (CGST + SGST)</option><option value="inter">Other State - IGST</option></select></label>
+          <label>Place of Supply / விற்பனை இடம்{placeOfSupply && gstEnabled ? ` (${supplyType === 'inter' ? 'IGST' : 'CGST + SGST'})` : ''}<select value={placeOfSupply} onChange={(event) => setPlaceOfSupply(event.target.value)}><option value="">Select state</option>{stateOptions.map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}</select></label>
         </div>
 
         <div className="bill-line-grid">
@@ -3207,7 +3273,7 @@ function BillHistory() {
   }
 
   async function removeBill(invoice) {
-    if (!window.confirm(`Remove bill ${invoice.number}? Sold quantities will be restored to inventory.`)) return
+    if (!window.confirm(`Remove bill ${invoice.number}? Sold quantities will be restored to inventory. The bill number will not be used again.`)) return
     setHistoryError('')
     setInvoices((current) => current.filter((entry) => (entry.id || entry.number) !== (invoice.id || invoice.number)))
     const restoredQuantities = getBillStockRestoration([invoice])
@@ -3299,6 +3365,11 @@ function BillHistory() {
     event.preventDefault()
     if (!editForm.name.trim() || !editForm.date) {
       setEditError('Customer name and bill date are required.')
+      return
+    }
+    const numberYear = String(editingInvoice.number || '').match(/^(?:SKE|BOS)-(\d{2}-\d{2})-\d+$/)?.[1]
+    if (numberYear && getFinancialYear(new Date(`${editForm.date}T00:00:00`)) !== numberYear) {
+      setEditError(`Bill ${editingInvoice.number} belongs to financial year ${numberYear}. Choose a date in that year.`)
       return
     }
 

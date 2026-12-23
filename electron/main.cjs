@@ -470,7 +470,19 @@ function createWindow() {
   })
 }
 
+// Two copies running at once could issue the same bill number or overwrite each other's data.
+const isFirstInstance = app.requestSingleInstanceLock()
+if (!isFirstInstance) app.quit()
+
+app.on('second-instance', () => {
+  const [window] = BrowserWindow.getAllWindows()
+  if (!window) return
+  if (window.isMinimized()) window.restore()
+  window.focus()
+})
+
 app.whenReady().then(() => {
+  if (!isFirstInstance) return
   app.setAppUserModelId('com.shreekrishna.enterprise')
   ensureBackupFolder().catch((error) => {
     console.error('Unable to create the desktop backup folder:', error)
