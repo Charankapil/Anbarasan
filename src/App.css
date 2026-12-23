@@ -595,6 +595,10 @@ td { height: 48px; border-top: 1px solid #f0f2f5; color: #778193; font-size: 10p
 td strong { color: #50596a; }
 .status { display: inline-flex; height: 22px; align-items: center; border-radius: 12px; padding: 0 9px; font-size: 8px; font-weight: 800; }
 .status.paid { background: #eaf8f1; color: #43a275; }
+.bill-history-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.bill-payment-summary { margin: 0 0 12px; font-size: 13px; }
+.bill-payment-entry { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; font-size: 12px; }
+.bill-payment-entry button { border: 0; background: none; color: #b42318; font-weight: 700; cursor: pointer; }
 .status.pending { background: #fff4e7; color: #d18a43; }
 .sidebar-backdrop { display: none; }
 

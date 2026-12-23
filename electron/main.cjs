@@ -115,35 +115,63 @@ function isValidBackup(backup) {
     Object.entries(backup).some(([key, value]) => key.startsWith('ske-') && typeof value === 'string')
 }
 
-async function readAccounts() {
-  try {
-    const saved = JSON.parse(await readFile(accountFile(), 'utf8'))
-    const accounts = Array.isArray(saved?.accounts)
-      ? saved.accounts
-      : saved && typeof saved.username === 'string'
-        ? [{ ...saved, role: 'admin' }]
-        : null
-    if (!accounts || accounts.some((account) =>
-      typeof account.username !== 'string' ||
-      typeof account.salt !== 'string' ||
-      typeof account.passwordHash !== 'string' ||
-      !['admin', 'user'].includes(account.role),
-    )) {
-      throw new Error('The saved offline accounts are invalid.')
-    }
-    return accounts
-  } catch (error) {
-    if (error.code === 'ENOENT') return null
-    throw error
+function parseAccounts(text) {
+  const saved = JSON.parse(text)
+  const accounts = Array.isArray(saved?.accounts)
+    ? saved.accounts
+    : saved && typeof saved.username === 'string'
+      ? [{ ...saved, role: 'admin' }]
+      : null
+  if (!accounts || !accounts.some((account) => account?.role === 'admin') || accounts.some((account) =>
+    typeof account?.username !== 'string' ||
+    typeof account.salt !== 'string' ||
+    typeof account.passwordHash !== 'string' ||
+    !['admin', 'user'].includes(account.role),
+  )) {
+    throw new Error('The saved offline accounts are invalid.')
   }
+  return accounts
 }
 
-async function writeAccounts(accounts) {
+// A copy of the (hashed) accounts is kept in the same browser storage as the
+// business data. If the account file is deleted or damaged, the accounts come
+// back from this copy, so first-time setup cannot be reopened over existing data.
+const accountCopyKey = 'offline-account-copy'
+
+async function readAccountCopy(webContents) {
+  const text = await webContents.executeJavaScript(`localStorage.getItem(${JSON.stringify(accountCopyKey)})`)
+  return text === null ? null : parseAccounts(text)
+}
+
+async function saveAccountCopy(webContents, accounts) {
+  const text = JSON.stringify({ version: 1, accounts })
+  await webContents.executeJavaScript(`localStorage.setItem(${JSON.stringify(accountCopyKey)}, ${JSON.stringify(text)})`)
+  webContents.session.flushStorageData()
+}
+
+async function readAccounts(webContents) {
+  let fileError
+  try {
+    return parseAccounts(await readFile(accountFile(), 'utf8'))
+  } catch (error) {
+    fileError = error
+  }
+  const accounts = await readAccountCopy(webContents)
+  if (accounts) {
+    await writeAccounts(accounts, webContents)
+    return accounts
+  }
+  if (fileError.code === 'ENOENT') return null
+  throw fileError
+}
+
+async function writeAccounts(accounts, webContents) {
   const file = accountFile()
   await mkdir(path.dirname(file), { recursive: true })
   const temporaryFile = `${file}.${process.pid}.${Date.now()}.tmp`
   await writeFile(temporaryFile, JSON.stringify({ version: 1, accounts }), { encoding: 'utf8', mode: 0o600 })
   await rename(temporaryFile, file)
+  await saveAccountCopy(webContents, accounts)
 }
 
 function createAuthSession(account) {
@@ -169,17 +197,17 @@ function isValidCredentials(username, password) {
     password.length <= 1024
 }
 
-ipcMain.handle('offline-auth:get-state', async () => ({
-  configured: Boolean((await readAccounts())?.some((account) => account.role === 'admin')),
+ipcMain.handle('offline-auth:get-state', async (event) => ({
+  configured: Boolean((await readAccounts(event.sender))?.some((account) => account.role === 'admin')),
 }))
 
-ipcMain.handle('offline-auth:setup', async (_event, credentials) => {
+ipcMain.handle('offline-auth:setup', async (event, credentials) => {
   const username = typeof credentials?.username === 'string' ? credentials.username.trim() : ''
   const password = credentials?.password
   if (!isValidCredentials(username, password)) {
     return { success: false, message: 'Enter a username and a password with at least 8 characters.' }
   }
-  const accounts = await readAccounts() || []
+  const accounts = await readAccounts(event.sender) || []
   if (accounts.some((account) => account.role === 'admin')) {
     return { success: false, message: 'An administrator account is already set up.' }
   }
@@ -193,16 +221,16 @@ ipcMain.handle('offline-auth:setup', async (_event, credentials) => {
     role: 'admin',
   }
   accounts.push(adminAccount)
-  await writeAccounts(accounts)
+  await writeAccounts(accounts, event.sender)
   return { success: true, session: createAuthSession(adminAccount) }
 })
 
-ipcMain.handle('offline-auth:login', async (_event, credentials) => {
+ipcMain.handle('offline-auth:login', async (event, credentials) => {
   const username = typeof credentials?.username === 'string' ? credentials.username.trim() : ''
   const password = credentials?.password
   if (typeof password !== 'string' || password.length === 0) return { success: false }
 
-  const accounts = await readAccounts()
+  const accounts = await readAccounts(event.sender)
   const account = accounts?.find((candidate) => candidate.username.toLowerCase() === username.toLowerCase())
   if (!account) return { success: false }
 
@@ -213,22 +241,22 @@ ipcMain.handle('offline-auth:login', async (_event, credentials) => {
   }
   const actualHash = await deriveKey(password, salt, expectedHash.length)
   const passwordMatches = timingSafeEqual(expectedHash, actualHash)
-  return passwordMatches
-    ? { success: true, session: createAuthSession(account) }
-    : { success: false }
+  if (!passwordMatches) return { success: false }
+  await saveAccountCopy(event.sender, accounts)
+  return { success: true, session: createAuthSession(account) }
 })
 
 ipcMain.handle('offline-auth:logout', async (_event, sessionId) => ({
   success: authSessions.delete(sessionId),
 }))
 
-ipcMain.handle('offline-auth:list-users', async (_event, sessionId) => {
+ipcMain.handle('offline-auth:list-users', async (event, sessionId) => {
   requireAdminSession(sessionId)
-  const accounts = await readAccounts() || []
+  const accounts = await readAccounts(event.sender) || []
   return accounts.map(({ username, role }) => ({ username, role }))
 })
 
-ipcMain.handle('offline-auth:create-user', async (_event, request) => {
+ipcMain.handle('offline-auth:create-user', async (event, request) => {
   requireAdminSession(request?.sessionId)
   const username = typeof request?.username === 'string' ? request.username.trim() : ''
   const password = request?.password
@@ -236,7 +264,7 @@ ipcMain.handle('offline-auth:create-user', async (_event, request) => {
     return { success: false, message: 'Enter a username and a password with at least 8 characters.' }
   }
 
-  const accounts = await readAccounts() || []
+  const accounts = await readAccounts(event.sender) || []
   if (accounts.some((account) => account.username.toLowerCase() === username.toLowerCase())) {
     return { success: false, message: 'That username is already in use.' }
   }
@@ -249,18 +277,18 @@ ipcMain.handle('offline-auth:create-user', async (_event, request) => {
     passwordHash: passwordHash.toString('base64'),
     role: 'user',
   })
-  await writeAccounts(accounts)
+  await writeAccounts(accounts, event.sender)
   return { success: true }
 })
 
-ipcMain.handle('offline-auth:remove-user', async (_event, request) => {
+ipcMain.handle('offline-auth:remove-user', async (event, request) => {
   requireAdminSession(request?.sessionId)
   const username = typeof request?.username === 'string' ? request.username.trim() : ''
-  const accounts = await readAccounts() || []
+  const accounts = await readAccounts(event.sender) || []
   const account = accounts.find((candidate) => candidate.username.toLowerCase() === username.toLowerCase())
   if (!account) return { success: false, message: 'That account no longer exists.' }
   if (account.role !== 'user') return { success: false, message: 'Administrator accounts cannot be removed here.' }
-  await writeAccounts(accounts.filter((candidate) => candidate !== account))
+  await writeAccounts(accounts.filter((candidate) => candidate !== account), event.sender)
   return { success: true }
 })
 

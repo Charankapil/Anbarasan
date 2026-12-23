@@ -31,3 +31,4 @@ Model-Bill.pdf
 .env.local
 .env.*
 !.env.example
+!.env.desktop

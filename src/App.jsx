@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { browserLocalPersistence, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut } from 'firebase/auth'
-import { addDoc, collection, deleteDoc, doc, getDocs, limit, orderBy, query, updateDoc, where } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, doc, getDocs, limit, orderBy, query, updateDoc } from 'firebase/firestore'
 import QRCode from 'qrcode'
 import { auth, db, isFirebaseConfigured, isOfflineDesktopBuild } from './firebase'
 import companyLogo from './assets/SK-LOGO.png'
@@ -51,6 +51,36 @@ if (typeof window !== 'undefined' && window.offlineFiles && window.Storage) {
     storagePrototype.__skeModuleSyncInstalled = true
   }
 }
+
+// Older versions gave every new product in one purchase the same id. Give each
+// repeated id a new one (the first product keeps its id, so old bills still match).
+function repairDuplicateProductIds() {
+  try {
+    const products = JSON.parse(localStorage.getItem('ske-products') || 'null')
+    if (!Array.isArray(products)) return
+    const usedIds = new Set(products.map((product) => product.id))
+    const seenIds = new Set()
+    let repaired = false
+    const nextProducts = products.map((product) => {
+      if (!seenIds.has(product.id)) {
+        seenIds.add(product.id)
+        return product
+      }
+      let suffix = 2
+      while (usedIds.has(`${product.id}-${suffix}`)) suffix += 1
+      const id = `${product.id}-${suffix}`
+      usedIds.add(id)
+      seenIds.add(id)
+      repaired = true
+      return { ...product, id }
+    })
+    if (repaired) localStorage.setItem('ske-products', JSON.stringify(nextProducts))
+  } catch (error) {
+    console.error('Could not check saved products for repeated ids:', error)
+  }
+}
+
+if (typeof window !== 'undefined' && window.localStorage) repairDuplicateProductIds()
 
 const icons = {
   grid: 'M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h7v7h-7v-7z',
@@ -307,18 +337,6 @@ const initialCustomers = [
   { id: 'customer-3', name: 'Royal Constructions', phone: '9000012345', email: 'accounts@royalbuild.com', gst: '33AABCR9012C1Z8', address: 'T Nagar, Chennai', state: 'Tamil Nadu' },
 ]
 
-function invoiceBelongsToCustomer(invoice, customer) {
-  const invoiceCustomer = invoice.customer || {}
-  if (invoiceCustomer.id && customer.id && invoiceCustomer.id === customer.id) return true
-
-  const customerPhone = String(customer.phone || customer.mobile || '').replace(/\D/g, '')
-  const invoicePhone = String(invoiceCustomer.phone || invoiceCustomer.mobile || '').replace(/\D/g, '')
-  if (customerPhone && invoicePhone) return customerPhone === invoicePhone
-  if (invoiceCustomer.id && customer.id) return false
-
-  return String(invoiceCustomer.name || '').trim().toLowerCase() === String(customer.name || '').trim().toLowerCase()
-}
-
 function createNextCustomerCode(customers) {
   const highestId = customers.reduce((highest, customer) => {
     const match = String(customer.customerCode || '').match(/^CUS-(\d+)$/i)
@@ -359,27 +377,11 @@ async function syncProductStockToFirestore(products, quantities) {
   await Promise.all(updates)
 }
 
-function CustomerManagement() {
+function CustomerManagement({ isAdmin }) {
   const [customers, setCustomers] = useState(() => {
     const saved = localStorage.getItem('ske-customers')
     if (!saved) return initialCustomers
     try { return JSON.parse(saved) } catch { return initialCustomers }
-  })
-  const [invoices, setInvoices] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('ske-invoices') || '[]')
-      return Array.isArray(saved) ? saved : []
-    } catch {
-      return []
-    }
-  })
-  const [products, setProducts] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('ske-products') || 'null')
-      return Array.isArray(saved) ? saved : initialProducts
-    } catch {
-      return initialProducts
-    }
   })
   const [deletedCustomers, setDeletedCustomers] = useState(() => {
     try {
@@ -435,14 +437,6 @@ function CustomerManagement() {
   }, [customers])
 
   useEffect(() => {
-    localStorage.setItem('ske-invoices', JSON.stringify(invoices))
-  }, [invoices])
-
-  useEffect(() => {
-    localStorage.setItem('ske-products', JSON.stringify(products))
-  }, [products])
-
-  useEffect(() => {
     localStorage.setItem('ske-deleted-customers', JSON.stringify(deletedCustomers))
   }, [deletedCustomers])
 
@@ -491,11 +485,7 @@ function CustomerManagement() {
   }
 
   async function deleteCustomer(customer) {
-    const linkedInvoices = invoices.filter((invoice) => invoiceBelongsToCustomer(invoice, customer))
-    const billNotice = linkedInvoices.length
-      ? ` This will also remove ${linkedInvoices.length} related bill${linkedInvoices.length === 1 ? '' : 's'} and restore their sold stock.`
-      : ''
-    if (!window.confirm(`Delete ${customer.name}?${billNotice}`)) return
+    if (!window.confirm(`Delete ${customer.name}? Their bills are kept in Bill History.`)) return
 
     setError('')
     setDeletedCustomers((current) => [{
@@ -504,28 +494,12 @@ function CustomerManagement() {
       customer: { ...customer },
     }, ...current])
     setCustomers((current) => current.filter((item) => item.id !== customer.id))
-    setInvoices((current) => current.filter((invoice) => !invoiceBelongsToCustomer(invoice, customer)))
-    const restoredQuantities = getBillStockRestoration(linkedInvoices)
-    const restoredProducts = addRestoredStock(products, restoredQuantities)
-    setProducts(restoredProducts)
-    try {
-      await syncProductStockToFirestore(restoredProducts, restoredQuantities)
-    } catch {
-      setError('Customer, bills, and local inventory were updated, but Firestore stock could not be synchronized.')
-    }
 
     if (isFirebaseConfigured && db && !customer.id.startsWith('local-customer-')) {
       try {
-        const remoteInvoices = await getDocs(query(
-          collection(db, 'invoices'),
-          where('customer.id', '==', customer.id),
-        ))
-        await Promise.all(remoteInvoices.docs.map((invoiceDocument) =>
-          deleteDoc(doc(db, 'invoices', invoiceDocument.id)),
-        ))
         await deleteDoc(doc(db, 'customers', customer.id))
       } catch {
-        setError('Customer, bills, and inventory were updated locally, but Firestore could not be fully synchronized.')
+        setError('Customer was deleted locally, but Firestore could not be synchronized.')
       }
     }
   }
@@ -553,39 +527,12 @@ function CustomerManagement() {
     setDeletedCustomers((current) => current.filter((item) => item.archiveId !== archivedCustomer.archiveId))
   }
 
-  async function removeDeletedCustomer(archivedCustomer) {
+  function removeDeletedCustomer(archivedCustomer) {
+    if (!isAdmin) return
     const customer = archivedCustomer.customer
-    if (!window.confirm(`Permanently remove ${customer.name} and related records from all modules?`)) return
+    if (!window.confirm(`Permanently remove ${customer.name}'s details? Their bills are kept in Bill History.`)) return
     setError('')
-
-    if (isFirebaseConfigured && db && !customer.id.startsWith('local-customer-')) {
-      try {
-        const remoteInvoices = await getDocs(query(
-          collection(db, 'invoices'),
-          where('customer.id', '==', customer.id),
-        ))
-        await Promise.all(remoteInvoices.docs.map((invoiceDocument) =>
-          deleteDoc(doc(db, 'invoices', invoiceDocument.id)),
-        ))
-        await deleteDoc(doc(db, 'customers', customer.id))
-      } catch {
-        setError('Could not permanently remove this customer from Firestore. The deleted-customer entry remains so you can retry.')
-        return
-      }
-    }
-
-    const remainingInvoices = invoices.filter((invoice) => !invoiceBelongsToCustomer(invoice, customer))
-    const remainingCustomers = customers.filter((item) =>
-      !invoiceBelongsToCustomer({ customer: item }, customer),
-    )
-    const remainingDeletedCustomers = deletedCustomers.filter((item) => item.archiveId !== archivedCustomer.archiveId)
-
-    setInvoices(remainingInvoices)
-    setCustomers(remainingCustomers)
-    setDeletedCustomers(remainingDeletedCustomers)
-    localStorage.setItem('ske-invoices', JSON.stringify(remainingInvoices))
-    localStorage.setItem('ske-customers', JSON.stringify(remainingCustomers))
-    localStorage.setItem('ske-deleted-customers', JSON.stringify(remainingDeletedCustomers))
+    setDeletedCustomers((current) => current.filter((item) => item.archiveId !== archivedCustomer.archiveId))
   }
 
   const filtered = customers.filter((customer) =>
@@ -620,7 +567,7 @@ function CustomerManagement() {
           </button>}
         </div>
         {error && <p className="inventory-error" role="alert">{error}</p>}
-        {showDeletedCustomers && <p className="inventory-error">Restore returns the customer details only. Bills removed when the customer was deleted are not restored.</p>}
+        {showDeletedCustomers && <p className="inventory-error">Restore returns the customer details. Bills are always kept in Bill History, even after a customer is deleted.</p>}
         <div className="table-wrap">
           <table className="inventory-table customer-table">
             <thead><tr>
@@ -652,7 +599,7 @@ function CustomerManagement() {
                   <td>{new Date(archivedAt).toLocaleDateString()}</td>
                   <td><div className="row-actions">
                     <button type="button" onClick={() => restoreDeletedCustomer({ archiveId, customer })}>Restore</button>
-                    <button type="button" className="delete" onClick={() => removeDeletedCustomer({ archiveId, customer })}>Remove</button>
+                    {isAdmin && <button type="button" className="delete" onClick={() => removeDeletedCustomer({ archiveId, customer })}>Remove</button>}
                   </div></td>
                 </tr>
               ))}
@@ -1168,6 +1115,27 @@ function loadCompanyDetails() {
   }
 }
 
+function roundMoney(value) {
+  return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100
+}
+
+function getInvoicePaid(invoice) {
+  if (Array.isArray(invoice.payments)) {
+    return roundMoney(invoice.payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0))
+  }
+  return invoice.status === 'Paid' ? roundMoney(invoice.grandTotal) : 0
+}
+
+function getInvoiceBalance(invoice) {
+  return Math.max(0, roundMoney(roundMoney(invoice.grandTotal) - getInvoicePaid(invoice)))
+}
+
+function withInvoicePayments(invoice, payments) {
+  const updated = { ...invoice, payments }
+  const status = getInvoiceBalance(updated) === 0 ? 'Paid' : getInvoicePaid(updated) > 0 ? 'Partial' : 'Pending'
+  return { ...updated, status }
+}
+
 function BillDocument({ invoice, companyDetails, qrDataUrl }) {
   return (
     <div className="simple-bill-preview">
@@ -1223,6 +1191,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           {companyDetails.ifsc && <p>IFSC: {companyDetails.ifsc}</p>}
           <p>UPI ID: {import.meta.env.VITE_UPI_ID || companyDetails.upiId}</p>
           <p>Payment Status: {invoice.status || 'Pending'}</p>
+          {invoice.status === 'Partial' && <p>Paid: {formatBillCurrency(getInvoicePaid(invoice))} | Balance: {formatBillCurrency(getInvoiceBalance(invoice))}</p>}
           <p>Thank you for your business.</p>
         </div>
         <div className="simple-bill-totals">
@@ -1236,7 +1205,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           <div className="simple-bill-grand"><span>Grand Total:</span><strong>{formatBillCurrency(invoice.grandTotal)}</strong></div>
         </div>
       </section>
-      {qrDataUrl && <div className="simple-bill-qr"><img src={qrDataUrl} alt="Payment QR" /><span>Scan to pay</span></div>}
+      {qrDataUrl && getInvoiceBalance(invoice) > 0 && <div className="simple-bill-qr"><img src={qrDataUrl} alt="Payment QR" /><span>Scan to pay</span></div>}
       <footer className="simple-bill-footer">{companyDetails.invoiceFooter}</footer>
     </div>
   )
@@ -1437,7 +1406,7 @@ function PurchaseManagement() {
   })
   const [supplierId, setSupplierId] = useState('')
   const [invoiceNumber, setInvoiceNumber] = useState('')
-  const [purchaseDate, setPurchaseDate] = useState('2026-12-19')
+  const [purchaseDate, setPurchaseDate] = useState(getLocalDateInputValue)
   const [gstEnabled, setGstEnabled] = useState(true)
   const [paymentMode, setPaymentMode] = useState('Cash')
   const [paidAmount, setPaidAmount] = useState(0)
@@ -1573,14 +1542,14 @@ function PurchaseManagement() {
 
     setProducts((current) => {
       const next = [...current]
-      validItems.forEach((item) => {
+      validItems.forEach((item, itemIndex) => {
         const quantity = Number(item.quantity || 0)
         const index = next.findIndex((product) => product.name.toLowerCase() === item.name.trim().toLowerCase())
         if (index >= 0) {
           next[index] = { ...next[index], stock: Number(next[index].stock || 0) + quantity, purchasePrice: Number(item.rate || next[index].purchasePrice || 0), hsn: item.hsn || next[index].hsn || '' }
         } else {
           next.push({
-            id: `product-${Date.now()}-${index}`,
+            id: `product-${purchase.id.slice('purchase-'.length)}-${itemIndex}`,
             name: item.name.trim(),
             sku: item.sku.trim(),
             hsn: item.hsn.trim(),
@@ -2722,8 +2691,11 @@ function BillPreparation() {
       setError('Select a product and enter a valid quantity.')
       return
     }
-    if (quantity > Number(product.stock || 0)) {
-      setError(`Only ${product.stock || 0} units available for ${product.name}`)
+    const alreadyOnBill = lines
+      .filter((line) => line.productId === product.id)
+      .reduce((sum, line) => sum + Number(line.quantity || 0), 0)
+    if (alreadyOnBill + quantity > Number(product.stock || 0)) {
+      setError(`Only ${product.stock || 0} units available for ${product.name}${alreadyOnBill ? ` (${alreadyOnBill} already on this bill)` : ''}`)
       return
     }
 
@@ -2781,7 +2753,10 @@ function BillPreparation() {
         const product = products.find((entry) => entry.id === line.productId)
         const quantity = Number(line.quantity || 0)
         const discount = Number(line.discount || 0)
-        if (quantity > Number(product?.stock || 0)) {
+        const billedQuantity = validLines
+          .filter((entry) => entry.productId === line.productId)
+          .reduce((sum, entry) => sum + Number(entry.quantity || 0), 0)
+        if (billedQuantity > Number(product?.stock || 0)) {
           throw new Error(`Only ${product?.stock || 0} units available for ${product?.name}`)
         }
         return {
@@ -3125,6 +3100,9 @@ function BillHistory() {
   const [editForm, setEditForm] = useState(null)
   const [editError, setEditError] = useState('')
   const [historyError, setHistoryError] = useState('')
+  const [paymentInvoiceKey, setPaymentInvoiceKey] = useState('')
+  const [paymentForm, setPaymentForm] = useState(null)
+  const [paymentError, setPaymentError] = useState('')
 
   useEffect(() => {
     localStorage.setItem('ske-invoices', JSON.stringify(invoices))
@@ -3140,7 +3118,7 @@ function BillHistory() {
 
     const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
     if (!upiId) return
-    const uri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${Number(invoice.grandTotal || 0).toFixed(2)}&cu=INR`
+    const uri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${getInvoiceBalance(invoice).toFixed(2)}&cu=INR`
     let cancelled = false
     QRCode.toDataURL(uri, { width: 240, margin: 1 })
       .then((dataUrl) => {
@@ -3205,6 +3183,10 @@ function BillHistory() {
     if ((fromDate || toDate) && !invoiceDate) return false
     return (!fromDate || invoiceDate >= fromDate) && (!toDate || invoiceDate <= toDate)
   })
+  const paymentInvoice = paymentInvoiceKey
+    ? invoices.find((invoice) => (invoice.id || invoice.number) === paymentInvoiceKey)
+    : null
+  const filteredOutstanding = roundMoney(filteredInvoices.reduce((total, invoice) => total + getInvoiceBalance(invoice), 0))
   const filteredTotal = filteredInvoices.reduce((total, invoice) => total + Number(invoice.grandTotal || 0), 0)
 
   function printBill(invoice) {
@@ -3261,6 +3243,58 @@ function BillHistory() {
     setEditError('')
   }
 
+  function openPayments(invoice) {
+    setPaymentInvoiceKey(invoice.id || invoice.number)
+    setPaymentForm({ amount: String(getInvoiceBalance(invoice)), date: getLocalDateInputValue(), mode: 'Cash', reference: '' })
+    setPaymentError('')
+  }
+
+  async function savePayments(payments) {
+    const updated = withInvoicePayments(paymentInvoice, payments)
+    setInvoices((current) => current.map((invoice) =>
+      (invoice.id || invoice.number) === paymentInvoiceKey ? updated : invoice,
+    ))
+    setPaymentForm((current) => ({ ...current, amount: String(getInvoiceBalance(updated)), reference: '' }))
+    setPaymentError('')
+    if (isFirebaseConfigured && db && updated.id && !updated.id.startsWith('invoice-') && !updated.id.startsWith('local-')) {
+      try {
+        await updateDoc(doc(db, 'invoices', updated.id), { payments, status: updated.status })
+      } catch {
+        setPaymentError('Payment saved locally. Could not update Firestore.')
+      }
+    }
+  }
+
+  function recordPayment(event) {
+    event.preventDefault()
+    const amount = roundMoney(paymentForm.amount)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setPaymentError('Enter a payment amount greater than zero.')
+      return
+    }
+    if (amount > getInvoiceBalance(paymentInvoice)) {
+      setPaymentError(`Payment cannot exceed the bill balance of ${formatBillCurrency(getInvoiceBalance(paymentInvoice))}.`)
+      return
+    }
+    if (!paymentForm.date) {
+      setPaymentError('Select a payment date.')
+      return
+    }
+    savePayments([...(paymentInvoice.payments || []), {
+      id: `payment-${Date.now()}`,
+      amount,
+      date: paymentForm.date,
+      mode: paymentForm.mode,
+      reference: paymentForm.reference.trim(),
+      createdAt: new Date().toISOString(),
+    }])
+  }
+
+  function removePayment(payment) {
+    if (!window.confirm(`Remove this payment of ${formatBillCurrency(payment.amount)}?`)) return
+    savePayments(paymentInvoice.payments.filter((entry) => entry.id !== payment.id))
+  }
+
   function saveEdit(event) {
     event.preventDefault()
     if (!editForm.name.trim() || !editForm.date) {
@@ -3313,12 +3347,12 @@ function BillHistory() {
           {filteredInvoices.length} bill{filteredInvoices.length === 1 ? '' : 's'} found
           {selectedCustomer ? ` for ${selectedCustomer.name || selectedCustomer.displayId}` : ''}
           {fromDate || toDate ? ` between ${fromDate || 'any date'} and ${toDate || 'any date'}` : ''}
-          {` - Total ${formatBillCurrency(filteredTotal)}`}
+          {` - Total ${formatBillCurrency(filteredTotal)} - Outstanding ${formatBillCurrency(filteredOutstanding)}`}
         </p>
         {historyError && <p className="inventory-error" role="alert">{historyError}</p>}
         <div className="table-wrap">
           <table className="bill-history-table">
-            <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Mobile</th><th>Total</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Mobile</th><th>Total</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {filteredInvoices.map((invoice) => (
                 <tr key={invoice.id || invoice.number}>
@@ -3327,17 +3361,20 @@ function BillHistory() {
                   <td>{invoice.customer?.name || '-'}</td>
                   <td>{invoice.customer?.mobile || invoice.customer?.phone || '-'}</td>
                   <td>{formatBillCurrency(invoice.grandTotal)}</td>
+                  <td>{formatBillCurrency(getInvoiceBalance(invoice))}</td>
+                  <td><span className={invoice.status === 'Paid' ? 'status paid' : 'status pending'}>{invoice.status || 'Pending'}</span></td>
                   <td>
                     <div className="bill-history-actions">
                       <button type="button" onClick={() => printBill(invoice)}>Print</button>
                       <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
-                      <button type="button" onClick={() => openPaymentQr(invoice)}>Payment QR</button>
+                      <button type="button" onClick={() => openPayments(invoice)}>Payments</button>
+                      <button type="button" disabled={getInvoiceBalance(invoice) === 0} onClick={() => openPaymentQr(invoice)}>Payment QR</button>
                       <button type="button" className="remove" onClick={() => removeBill(invoice)}>Remove</button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {filteredInvoices.length === 0 && <tr><td colSpan="6" className="empty-state">{invoices.length === 0 ? 'No bills recorded yet' : 'No bills match the selected customer and date range'}</td></tr>}
+              {filteredInvoices.length === 0 && <tr><td colSpan="8" className="empty-state">{invoices.length === 0 ? 'No bills recorded yet' : 'No bills match the selected customer and date range'}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -3365,9 +3402,42 @@ function BillHistory() {
             </div>
             <div className="bill-history-qr-content">
               {qrDataUrl ? <img src={qrDataUrl} alt={`Payment QR for ${qrInvoice.number}`} /> : <p>{qrError || 'Generating payment QR...'}</p>}
-              <strong>Amount: {formatBillCurrency(qrInvoice.grandTotal)}</strong>
+              <strong>Amount: {formatBillCurrency(getInvoiceBalance(qrInvoice))}</strong>
               <span>UPI ID: {import.meta.env.VITE_UPI_ID || companyDetails.upiId}</span>
             </div>
+          </section>
+        </div>
+      )}
+
+      {paymentInvoice && paymentForm && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="product-modal bill-payment-modal" role="dialog" aria-modal="true" aria-labelledby="bill-payment-title">
+            <div className="modal-heading">
+              <div><span>{paymentInvoice.number} - {paymentInvoice.customer?.name}</span><h2 id="bill-payment-title">Customer Payments</h2></div>
+              <button type="button" onClick={() => setPaymentInvoiceKey('')} aria-label="Close">×</button>
+            </div>
+            <form onSubmit={recordPayment}>
+              <p className="bill-payment-summary">
+                Total {formatBillCurrency(paymentInvoice.grandTotal)} | Paid {formatBillCurrency(getInvoicePaid(paymentInvoice))} | <strong>Balance {formatBillCurrency(getInvoiceBalance(paymentInvoice))}</strong>
+              </p>
+              {(paymentInvoice.payments || []).map((payment) => (
+                <p key={payment.id} className="bill-payment-entry">
+                  <span>{formatInvoiceDate(payment.date)} - {payment.mode}{payment.reference ? ` (${payment.reference})` : ''} - {formatBillCurrency(payment.amount)}</span>
+                  <button type="button" onClick={() => removePayment(payment)}>Remove</button>
+                </p>
+              ))}
+              {getInvoiceBalance(paymentInvoice) > 0 && <div className="form-grid">
+                <label>Amount ₹<input type="number" min="0.01" step="0.01" value={paymentForm.amount} onChange={(event) => setPaymentForm((current) => ({ ...current, amount: event.target.value }))} required /></label>
+                <label>Payment Date<input type="date" value={paymentForm.date} onChange={(event) => setPaymentForm((current) => ({ ...current, date: event.target.value }))} required /></label>
+                <label>Mode<select value={paymentForm.mode} onChange={(event) => setPaymentForm((current) => ({ ...current, mode: event.target.value }))}><option>Cash</option><option>UPI</option><option>Bank Transfer</option><option>Cheque</option></select></label>
+                <label>Reference<input value={paymentForm.reference} onChange={(event) => setPaymentForm((current) => ({ ...current, reference: event.target.value }))} placeholder="UPI / cheque number" /></label>
+              </div>}
+              {paymentError && <p className="form-error" role="alert">{paymentError}</p>}
+              <div className="modal-actions">
+                <button type="button" onClick={() => setPaymentInvoiceKey('')}>Close</button>
+                {getInvoiceBalance(paymentInvoice) > 0 && <button type="submit" className="primary-button">Record Payment</button>}
+              </div>
+            </form>
           </section>
         </div>
       )}
@@ -3726,7 +3796,7 @@ async function chooseInvoiceFolder(savedHandle) {
 async function createInvoicePdfBlob(invoice, companyDetails) {
   const { default: html2pdf } = await import('html2pdf.js')
   const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
-  const qrUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${Number(invoice.grandTotal || 0).toFixed(2)}&cu=INR`
+  const qrUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${getInvoiceBalance(invoice).toFixed(2)}&cu=INR`
   const qrDataUrl = upiId ? await QRCode.toDataURL(qrUri, { width: 240, margin: 1 }) : ''
   const container = document.createElement('div')
   container.className = 'bill-pdf-render-root'
@@ -4240,7 +4310,7 @@ function Dashboard({ onLogout, user, moduleSyncError, onDismissModuleSyncError }
            active === 'Supplier Payment' ? <SupplierPaymentManagement /> :
            active === 'GST & Stock Reports' ? <GSTStockReports /> :
            active === 'Users & Roles' ? window.offlineAuth ? <OfflineUserManagement session={user} /> : <EnterpriseFeature feature={active} /> :
-           active === 'Products' ? <ProductInventory /> : active === 'Customers' ? <CustomerManagement /> : active === 'Payments' ? <BillingSystem /> : (
+           active === 'Products' ? <ProductInventory /> : active === 'Customers' ? <CustomerManagement isAdmin={isAdmin} /> : active === 'Payments' ? <BillingSystem /> : (
           <>
           <DashboardOverview onNavigate={navigateTo} />
           </>
